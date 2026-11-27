@@ -1,19 +1,16 @@
 # fswatch.cr — macOS/*BSD backend: kqueue EVFILT_VNODE.
 #
-# EXPERIMENTAL: developed against the kqueue(2) man pages and the
-# libfswatch kqueue monitor's approach; not yet exercised on a
-# macOS/BSD CI runner. Treat as a starting point, test before
-# relying on it — or pass the Poll backend explicitly.
-#
-# Model: one vnode watch (open fd + EV_ADD) per watched path. Unlike
-# inotify, a directory's NOTE_WRITE carries NO child name — the event
-# says "this directory changed" — so directory events are coarse:
-#   * a watched DIRECTORY reports Modified on any child change;
-#   * recursion keeps the watch set in step (NOTE_WRITE triggers a
-#     rescan that arms watches for new directories), but the events
-#     still won't name individual children.
-# File events (Modified/Attrib/Deleted on the file itself) are exact.
-# This is the fundamental kqueue trade-off libfswatch documents too.
+# Verified on macOS 26 (arm64). The kernel model shapes everything
+# below:
+#   * a directory's NOTE_WRITE carries NO child name — child
+#     Created/Deleted events are synthesized by diffing the directory
+#     listing on every NOTE_WRITE (libfswatch's kqueue approach);
+#   * recursion keeps the watch set in step: a runtime-created
+#     directory is armed AND its descent reported, closing the arming
+#     race for rapid mkdir bursts (inotify's add_discovered trade);
+#   * a file's own watch reports Modified/Attrib/Deleted exactly, but
+#     only files the diff armed at birth — pre-existing files are
+#     directory-level signals only (no per-child events).
 
 {% if flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) || flag?(:netbsd) %}
   # The stdlib already binds kqueue(2)/kevent(2) in LibC on every
@@ -33,7 +30,7 @@ module FSWatch
       EV_DELETE   =  0x2_u16
       EV_CLEAR    = 0x20_u16
       EV_ERROR    = 0x4000_u16
-      EVFILT_VNODE = -8_i16
+      EVFILT_VNODE = -4_i16
 
       NOTE_DELETE = 0x1_u32
       NOTE_WRITE  = 0x2_u32
@@ -59,9 +56,12 @@ module FSWatch
       STOP_CADENCE = 0.5.seconds
 
       @kq : Int32
-      @kq_io : IO::FileDescriptor
       @fd_paths = {} of Int32 => String
       @path_fds = {} of String => Int32
+      # Per watched directory: the child names seen at the last diff —
+      # NOTE_WRITE names no child, so Created/Deleted for children are
+      # synthesized by diffing against this (libfswatch's approach).
+      @children = {} of String => Array(String)
       @skip : (String -> Bool)?
       @stopped = Atomic(Bool).new(false)
       # A zeroed timespec: kevent as a pure drain call.
@@ -73,14 +73,14 @@ module FSWatch
         kq = sys_kqueue
         raise IO::Error.new("kqueue(2) failed") if kq < 0
         @kq = kq
-        io = IO::FileDescriptor.new(kq)
-        # See the inotify backend: the fd-type probe would clear the
-        # kqueue fd's O_NONBLOCK and wedge the scheduler thread.
-        IO::FileDescriptor.set_blocking(kq, false)
-        @kq_io = io
+        # No IO::FileDescriptor wrapper: its constructor probes the fd
+        # type with fcntl(F_GETFL), which fails ENOTTY on kqueue
+        # descriptors (macOS 26), and the wrapper itself is never read —
+        # kevent(2) is the interface. The raw fd closes in #run's
+        # ensure; nothing else touches it.
       end
 
-      def add(path : String) : Nil
+      def add(path : String, report : Bool = false) : Nil
         return if @path_fds.has_key?(path)
         fd = sys_open(path)
         return if fd < 0
@@ -95,13 +95,27 @@ module FSWatch
         end
         @fd_paths[fd] = path
         @path_fds[path] = fd
-        return unless @recursive
         return unless directory?(path)
+        # Seed the diff baseline before descent so the first NOTE_WRITE
+        # diffs against the armed state (no spurious Created burst).
+        seed_children(path)
+        return unless @recursive
         begin
           Dir.each_child(path) do |name|
             child = File.join(path, name)
+            # A directory discovered at RUNTIME (the diff's created
+            # branch): the descent also reports the children it finds
+            # — the arming-race closer, the same trade as inotify's
+            # add_discovered (children born between the mkdir and the
+            # arming get no kernel event; rare duplicates beat a
+            # missing file).
+            if report
+              flags = Event::Flag::Created
+              flags |= Event::Flag::IsDir if directory?(child)
+              emit Event.new(child, flags)
+            end
             next if @skip.try &.call(child)
-            add(child) if directory?(child)
+            add(child, report) if directory?(child)
           end
         rescue File::NotFoundError | File::AccessDeniedError
         end
@@ -117,9 +131,13 @@ module FSWatch
           LibC.kevent(@kq, pointerof(change), 1, nil, 0, nil)
           sys_close(fd)
         end
+        @children.delete(path)
         prefix = path.ends_with?(File::SEPARATOR) ? path : path + File::SEPARATOR
         @path_fds.keys.select(&.starts_with?(prefix)).each do |sub|
           remove(sub)
+        end
+        @children.keys.select(&.starts_with?(prefix)).each do |sub|
+          @children.delete(sub)
         end
       end
 
@@ -146,7 +164,7 @@ module FSWatch
         @fd_paths.each_key { |fd| sys_close(fd) }
         @fd_paths.clear
         @path_fds.clear
-        @kq_io.close unless @kq_io.closed?
+        sys_close(@kq)
       end
 
       def stop : Nil
@@ -201,13 +219,46 @@ module FSWatch
 
       private def rescan(path : String) : Nil
         begin
-          Dir.each_child(path) do |name|
-            child = File.join(path, name)
-            next if @skip.try &.call(child)
-            add(child) unless @path_fds.has_key?(child)
-          end
+          now = Dir.children(path)
         rescue File::NotFoundError | File::AccessDeniedError
+          return
         end
+        now = now.reject { |name| @skip.try &.call(File.join(path, name)) }
+        before = @children.fetch(path) { seed_children(path) }
+        @children[path] = now
+        # Children born since the last diff: emit Created and arm them
+        # (files too — a content write must reach their own watch;
+        # discovered directories report their own descent, closing the
+        # arming race).
+        (now - before).each do |name|
+          child = File.join(path, name)
+          flags = Event::Flag::Created
+          flags |= Event::Flag::IsDir if directory?(child)
+          add(child, report: directory?(child))
+          emit Event.new(child, flags)
+        end
+        # Children gone: emit Deleted (the parent diff is their only
+        # eulogy — their own watches are being torn down here).
+        (before - now).each do |name|
+          child = File.join(path, name)
+          flags = Event::Flag::Deleted
+          flags |= Event::Flag::IsDir if @children.has_key?(child) || directory?(child)
+          remove(child)
+          emit Event.new(child, flags)
+        end
+      end
+
+      # The diff baseline: the filtered child listing of a freshly
+      # armed directory (empty when unreadable).
+      private def seed_children(path : String) : Array(String)
+        listing = begin
+          Dir.children(path)
+        rescue File::NotFoundError | File::AccessDeniedError
+          [] of String
+        end
+        listing = listing.reject { |name| @skip.try &.call(File.join(path, name)) }
+        @children[path] = listing
+        listing
       end
 
       private def directory?(path : String) : Bool
